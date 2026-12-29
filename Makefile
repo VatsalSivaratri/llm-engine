@@ -40,10 +40,14 @@ test: build/matvec_warp
 sanitize: build/matvec_warp_debug data
 	cd build && compute-sanitizer ./matvec_warp_debug $(T)
 
+engine:
+	mkdir -p build && nvcc -O2 engine/engine.cu -o build/engine
+
 # Needs permission to read GPU counters. Works on Colab, not on Kaggle.
 profile: build/matvec_warp data
 	cd build && $(NCU) --launch-skip 1000 --launch-count 1 --clock-control none \
 	    --section SpeedOfLight --section Occupancy --section WarpStateStats ./matvec_warp $(T)
+
 
 clean:
 	rm -rf build
