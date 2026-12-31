@@ -50,6 +50,44 @@ std::vector<int32_t> load_tokens(const std::string& path) {
   return ids;
 }
 
+
+/*
+ * Performt the RMSnorm operation with an input vector x, and weights w
+ *
+ * To recap:
+ * rms = sqrt(x1^2 + x2^2 + x3^2 .. x{col-1}^2 / cols + eps)
+ * out[i] = x[i] / rms * w[i % cols];
+ */
+
+__global__ void rmsnorm(const float* x, const __half* w, float* out) {
+  __shared__ float partial[256];
+  __shared__ float scale;
+  // row = this block's row: blockIdx.x * 2048
+  // A: sum x[row + c]^2 over this thread's columns (stride loop) into a local float
+  // B: store it in partial[threadIdx.x]
+  float running_sum = 0.0f;
+  for (int c = threadIdx.x; c < 2048; c += blockDim.x) {
+    running_sum += powf(x[blockIdx.x * 2048 + c], 2.0f);
+  }
+  partial[threadIdx.x] = running_sum;
+  __syncthreads();
+  // C: thread 0 only: add up all 256 partials,
+  //    scale = 1.0f / sqrtf(total / 2048 + 1e-5f)
+  if (threadIdx.x == 0) {
+    float sum = 0.0f;
+    for (int i = 0; i < 256; i++) {
+      sum += partial[i];
+    }
+    scale = 1 / sqrtf(sum / 2048 + 1e-5f);
+  }
+  __syncthreads();
+  // D: same stride loop: out = x * scale * __half2float(w[c])
+  for (int c = threadIdx.x; c < 2048; c += blockDim.x) {
+    out[blockIdx.x * 2048 + c] = x[blockIdx.x * 2048 + c] * scale * __half2float(w[c]);
+  }
+}
+
+
 /*
  * Assign one block for each embedding.
  * For each thread, start at it's thread index, and then copy the
@@ -154,4 +192,18 @@ int main(int argc, char** argv) {
   CHECK(cudaMemcpy(out.data(), d_out, out.size() * sizeof(float), cudaMemcpyDeviceToHost));
   std::ofstream o("build/embed_out.bin", std::ios::binary);
   o.write(reinterpret_cast<const char*>(out.data()), out.size() * sizeof(float));
+
+
+  const __half* norm_w = tensor_ptr(d_weights, manifest_map.at("model.layers.0.input_layernorm.weight"));
+  float* d_norm = nullptr;
+  CHECK(cudaMalloc(&d_norm, (size_t)ntok * 2048 * sizeof(float)));
+  rmsnorm<<<ntok, 256>>>(d_out, norm_w, d_norm);
+  CHECK(cudaGetLastError());
+  CHECK(cudaDeviceSynchronize());
+
+  std::vector<float> norm((size_t)ntok * 2048);
+  CHECK(cudaMemcpy(norm.data(), d_norm, norm.size() * sizeof(float), cudaMemcpyDeviceToHost));
+  std::ofstream no("build/norm_out.bin", std::ios::binary);
+  no.write(reinterpret_cast<const char*>(norm.data()), norm.size() * sizeof(float));
+  no.close();
 }
