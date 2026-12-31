@@ -27,10 +27,38 @@ const __half* tensor_ptr(const char* base, const Tensor &t) {
   return reinterpret_cast<const __half*> (base + t.offset);
 }
 
+std::vector<int32_t> load_tokens(const std::string& path) {
+  LOG("Loading tokens from %s", path.c_str());
+  std::ifstream f(path, std::ios::binary);
+  if (!f.is_open()) {
+    LOG("ERROR: Could not open %s", path.c_str());
+    return {};
+  }
+  uint16_t n_header_bytes;
+  f.seekg(8, std::ios::cur);
+  f.read(reinterpret_cast<char*>(&n_header_bytes), sizeof(n_header_bytes));
+  f.seekg(n_header_bytes, std::ios::cur);
+  LOG("There are %u bytes", n_header_bytes);
+  int start = 8 + sizeof(uint16_t) + n_header_bytes;
+  size_t count = (std::filesystem::file_size(path) - start) / sizeof(int32_t);
+  std::vector<int32_t> ids(count);
+  f.read(reinterpret_cast<char*>(ids.data()), count * sizeof(int32_t));
+  if (!f) {
+    LOG("ERROR: short read on %s", path.c_str()); return {};
+  }
+  LOG("Read in %zu token indices", count);
+  return ids;
+}
 
-
-__global__ embed(const __half* table, const int* tokens, float* out) {
-
+/*
+ * Assign one block for each embedding.
+ * For each thread, start at it's thread index, and then copy the
+ * value from the table into the appropriate location in out.
+ */
+__global__ void embed(const __half* table, const int* tokens, float* out) {
+  for (int c = threadIdx.x; c < 2048; c += blockDim.x) {
+    out[blockIdx.x * 2048 + c] = __half2float(*(table + tokens[blockIdx.x] * 2048 + c));
+  }
 }
 
 /*
@@ -68,7 +96,7 @@ int main(int argc, char** argv) {
   std::string manifest = dir + "/manifest.txt";
   std::string weights = dir + "/weights.bin";
   std::unordered_map<std::string, Tensor> manifest_map = load_manifest(manifest);
-  LOG("manifest_map has %d items", manifest_map.size());
+  LOG("manifest_map has %zu items", manifest_map.size());
   LOG("-- [STEP 2] Load weights.bin --");
   std::uintmax_t weights_size = std::filesystem::file_size(weights);
   LOG("There are %ju bytes in weights.bin", weights_size);
@@ -102,4 +130,28 @@ int main(int argc, char** argv) {
   LOG("[INFO] After cudaMemcpy weights:\nFree memory - %zu \n"
       "Total memory - %zu", free_after >> 20, total >> 20);
 
+  LOG("-- [STEP 4] Embedding lookup --");
+  const __half* table = tensor_ptr(d_weights, manifest_map.at("model.embed_tokens.weight"));
+
+  std::vector<int32_t> ids = load_tokens("dumps/france/tokens.npy");
+  if (ids.empty()) return 1;
+  int ntok = ids.size();
+  for (int32_t id : ids) LOG("token id: %d", id);
+
+  int32_t* d_ids = nullptr;
+  CHECK(cudaMalloc(&d_ids, ntok * sizeof(int32_t)));
+  CHECK(cudaMemcpy(d_ids, ids.data(), ntok * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+  float* d_out = nullptr;
+  CHECK(cudaMalloc(&d_out, (size_t)ntok * 2048 * sizeof(float)));
+
+  embed<<<ntok, 256>>>(table, d_ids, d_out);
+
+  CHECK(cudaGetLastError());
+  CHECK(cudaDeviceSynchronize());
+
+  std::vector<float> out((size_t)ntok * 2048);
+  CHECK(cudaMemcpy(out.data(), d_out, out.size() * sizeof(float), cudaMemcpyDeviceToHost));
+  std::ofstream o("build/embed_out.bin", std::ios::binary);
+  o.write(reinterpret_cast<const char*>(out.data()), out.size() * sizeof(float));
 }
