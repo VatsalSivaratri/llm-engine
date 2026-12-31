@@ -5,7 +5,7 @@ T    ?= 256
 
 KERNELS := $(patsubst kernels/%.cu,build/%,$(wildcard kernels/*.cu))
 
-.PHONY: all data naive warp copy test sweep sanitize profile clean
+.PHONY: all data naive warp copy test sweep sanitize profile clean engine
 
 all: $(KERNELS)
 
